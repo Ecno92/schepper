@@ -29,6 +29,91 @@ network:
 """
 
 _SIZE_RE = re.compile(r"^\d+[mg]$", re.IGNORECASE)
+_PORT_RE = re.compile(r"(\d+)(?:\s*-\s*(\d+))?")
+
+
+# ---------------------------------------------------------------------------
+# YAML loading
+# ---------------------------------------------------------------------------
+
+_INT_TAG = "tag:yaml.org,2002:int"
+# PyYAML's int pattern minus the YAML 1.1 base-60 form, which would read an
+# unquoted ``22:22`` (a natural port mapping) as the integer 1342.
+_INT_RE = re.compile(
+    r"^(?:[-+]?0b[0-1_]+"
+    r"|[-+]?0[0-7_]+"
+    r"|[-+]?(?:0|[1-9][0-9_]*)"
+    r"|[-+]?0x[0-9a-fA-F_]+)$"
+)
+
+
+class _ConfigLoader(yaml.SafeLoader):
+    """SafeLoader that does not read ``A:B`` as a base-60 integer."""
+
+
+_ConfigLoader.yaml_implicit_resolvers = {
+    first: [(tag, _INT_RE if tag == _INT_TAG else rx) for tag, rx in resolvers]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+
+
+# ---------------------------------------------------------------------------
+# Port specs
+# ---------------------------------------------------------------------------
+
+def _parse_port_side(text: str) -> tuple[int, int]:
+    """Parse ``3000`` or ``8000-8010`` into an inclusive (first, last) range."""
+    m = _PORT_RE.fullmatch(text.strip())
+    if not m:
+        raise ValueError(f"invalid port '{text.strip()}'")
+    lo = int(m.group(1))
+    hi = int(m.group(2)) if m.group(2) is not None else lo
+    if not (1 <= lo <= 65535 and 1 <= hi <= 65535):
+        if m.group(2) is None:
+            raise ValueError(f"port {lo} is out of range (1–65535)")
+        raise ValueError(f"port range {lo}-{hi} contains out-of-range values")
+    if lo > hi:
+        raise ValueError(f"port range {lo}-{hi}: start must be <= end")
+    return lo, hi
+
+
+def _parse_port_spec(spec: Union[str, int]) -> list[tuple[int, int]]:
+    """Expand one entry of ``ports`` into (host_port, sandbox_port) pairs.
+
+    ``3000`` and ``8000-8010`` map each port to itself; ``HOST:SANDBOX`` and
+    ``HOST_FIRST-HOST_LAST:SANDBOX_FIRST-SANDBOX_LAST`` map them pairwise.
+    """
+    s = str(spec).strip()
+    sides = s.split(":")
+    if len(sides) > 2:
+        raise ValueError(f"'{s}': expected PORT or HOST:SANDBOX")
+    host_lo, host_hi = _parse_port_side(sides[0])
+    sandbox_lo, sandbox_hi = _parse_port_side(sides[-1])
+    n_host, n_sandbox = host_hi - host_lo + 1, sandbox_hi - sandbox_lo + 1
+    if n_host != n_sandbox:
+        raise ValueError(
+            f"'{s}': host side has {n_host} port(s) but sandbox side has {n_sandbox}; "
+            "both sides must be ranges of the same length"
+        )
+    return [(host_lo + i, sandbox_lo + i) for i in range(n_host)]
+
+
+def expand_ports(ports: list) -> list[tuple[int, int]]:
+    """Expand ``ports`` entries into sorted, unique (host_port, sandbox_port) pairs."""
+    pairs = sorted({pair for spec in ports for pair in _parse_port_spec(spec)})
+    sandbox_by_host: dict[int, int] = {}
+    for host, sandbox in pairs:
+        if host in sandbox_by_host:
+            raise ValueError(
+                f"host port {host} is mapped to both sandbox port "
+                f"{sandbox_by_host[host]} and {sandbox}"
+            )
+        sandbox_by_host[host] = sandbox
+    return pairs
+
+
+def _fmt_ports(pairs) -> str:
+    return ", ".join(f"{host}:{sandbox}" for host, sandbox in sorted(pairs)) or "none"
 
 
 # ---------------------------------------------------------------------------
@@ -95,19 +180,7 @@ class SandboxConfig(BaseModel):
     @field_validator("ports")
     @classmethod
     def validate_ports(cls, v: list) -> list:
-        for spec in v:
-            s = str(spec).strip()
-            if "-" in s and not s.startswith("-"):
-                parts = s.split("-", 1)
-                lo, hi = int(parts[0].strip()), int(parts[1].strip())
-                if not (1 <= lo <= 65535 and 1 <= hi <= 65535):
-                    raise ValueError(f"port range {s} contains out-of-range values")
-                if lo > hi:
-                    raise ValueError(f"port range {s}: start must be <= end")
-            else:
-                port = int(s)
-                if not 1 <= port <= 65535:
-                    raise ValueError(f"port {port} is out of range (1–65535)")
+        expand_ports(v)  # raises ValueError for any invalid or conflicting entry
         return v
 
 
@@ -129,7 +202,7 @@ def load_config() -> SandboxConfig:
         )
         sys.exit(1)
     with open(path) as f:
-        raw = yaml.safe_load(f) or {}
+        raw = yaml.load(f, Loader=_ConfigLoader) or {}
     if not raw.get("name"):
         raw["name"] = Path.cwd().name
     try:
@@ -140,18 +213,6 @@ def load_config() -> SandboxConfig:
             field = ".".join(str(x) for x in err["loc"])
             click.echo(f"  {field}: {err['msg']}", err=True)
         sys.exit(1)
-
-
-def expand_ports(ports: list) -> list[int]:
-    result = []
-    for spec in ports:
-        s = str(spec).strip()
-        if "-" in s and not s.startswith("-"):
-            lo, hi = s.split("-", 1)
-            result.extend(range(int(lo.strip()), int(hi.strip()) + 1))
-        else:
-            result.append(int(s))
-    return sorted(result)
 
 
 def get_sandbox_info(name: str) -> dict | None:
@@ -165,24 +226,33 @@ def get_sandbox_info(name: str) -> dict | None:
     return None
 
 
-def _host_port(entry: dict) -> int | None:
-    for key in ("host_port", "hostPort", "HostPort", "PublicPort"):
+def _first_int(entry: dict, keys: tuple[str, ...]) -> int | None:
+    for key in keys:
         v = entry.get(key)
         if v is not None:
             return int(v)
     return None
 
 
-def get_published_ports(name: str) -> set[int]:
+def _port_mapping(entry: dict) -> tuple[int, int] | None:
+    """Return (host_port, sandbox_port) for one entry of ``sbx ports --json``."""
+    host = _first_int(entry, ("host_port", "hostPort", "HostPort", "PublicPort"))
+    if host is None:
+        return None
+    sandbox = _first_int(entry, ("sandbox_port", "sandboxPort", "SandboxPort", "PrivatePort"))
+    return host, host if sandbox is None else sandbox
+
+
+def get_published_ports(name: str) -> set[tuple[int, int]]:
     result = sh(["sbx", "ports", name, "--json"], check=False, capture=True)
     if result.returncode != 0 or not result.stdout.strip():
         return set()
     try:
         ports = set()
         for entry in json.loads(result.stdout) or []:
-            hp = _host_port(entry)
-            if hp is not None:
-                ports.add(hp)
+            mapping = _port_mapping(entry)
+            if mapping is not None:
+                ports.add(mapping)
         return ports
     except (json.JSONDecodeError, TypeError, ValueError):
         return set()
@@ -301,8 +371,8 @@ def up():
         cmd = ["sbx", "create", "--name", name, "--memory", config.memory]
         if config.cpus:
             cmd += ["--cpus", str(config.cpus)]
-        for port in sorted(desired_ports):
-            cmd += ["-p", f"{port}:{port}"]
+        for host, sandbox in sorted(desired_ports):
+            cmd += ["-p", f"{host}:{sandbox}"]
         for resource in config.network.deny:
             cmd += ["--deny-network", resource]
         cmd += [config.kit, str(Path.cwd())]
@@ -311,7 +381,7 @@ def up():
         click.echo(f"  kit:     {config.kit}")
         click.echo(f"  memory:  {config.memory}")
         click.echo(f"  storage: {config.storage}")
-        click.echo(f"  ports:   {', '.join(str(p) for p in sorted(desired_ports)) or 'none'}")
+        click.echo(f"  ports:   {_fmt_ports(desired_ports)}")
         click.echo(f"  allow:   {', '.join(config.network.allow) or 'none'}")
         click.echo(f"  deny:    {', '.join(config.network.deny) or 'none'}")
         click.confirm("Create?", abort=True)
@@ -328,19 +398,20 @@ def up():
         if to_add or to_remove:
             changed = True
             click.echo(f"Port changes for '{name}':")
-            for port in sorted(to_add):
-                click.echo(f"  + {port}:{port}")
-            for port in sorted(to_remove):
-                click.echo(f"  - {port}:{port}")
+            for host, sandbox in sorted(to_remove):
+                click.echo(f"  - {host}:{sandbox}")
+            for host, sandbox in sorted(to_add):
+                click.echo(f"  + {host}:{sandbox}")
             click.confirm("Apply?", abort=True)
-            for port in sorted(to_add):
-                r = sh(["sbx", "ports", name, "--publish", f"{port}:{port}"], check=False)
+            # Unpublish first so a host port can move between sandbox ports
+            for host, sandbox in sorted(to_remove):
+                r = sh(["sbx", "ports", name, "--unpublish", f"{host}:{sandbox}"], check=False)
                 if r.returncode != 0:
-                    click.echo(f"  Warning: failed to publish {port}", err=True)
-            for port in sorted(to_remove):
-                r = sh(["sbx", "ports", name, "--unpublish", f"{port}:{port}"], check=False)
+                    click.echo(f"  Warning: failed to unpublish {host}:{sandbox}", err=True)
+            for host, sandbox in sorted(to_add):
+                r = sh(["sbx", "ports", name, "--publish", f"{host}:{sandbox}"], check=False)
                 if r.returncode != 0:
-                    click.echo(f"  Warning: failed to unpublish {port}", err=True)
+                    click.echo(f"  Warning: failed to publish {host}:{sandbox}", err=True)
 
         # Reconcile network policy rules
         net_changes = network_diff(config.network, get_network_rules(name))
@@ -389,14 +460,14 @@ def status():
     if info is None:
         click.echo(f"{name}  not created  (run 'schepper up')")
         return
-    ports = sorted(get_published_ports(name))
+    ports = get_published_ports(name)
     workspace = (info.get("workspaces") or [""])[0]
     click.echo(f"name:      {name}")
     click.echo(f"status:    {info.get('status', '?')}")
     click.echo(f"kit:       {info.get('agent', '?')}")
     click.echo(f"memory:    {info.get('memory', '?')}")
     click.echo(f"workspace: {workspace}")
-    click.echo(f"ports:     {', '.join(str(p) for p in ports) or 'none'}")
+    click.echo(f"ports:     {_fmt_ports(ports)}")
     rules = get_network_rules(name)
     click.echo(f"allow:     {', '.join(sorted(rules['allow'])) or 'none'}")
     click.echo(f"deny:      {', '.join(sorted(rules['deny'])) or 'none'}")
@@ -447,14 +518,16 @@ def inspect(name):
         sys.exit(1)
 
     ports_result = sh(["sbx", "ports", name, "--json"], check=False, capture=True)
-    ports = []
+    mappings = set()
     try:
         for entry in json.loads(ports_result.stdout) or []:
-            hp = _host_port(entry)
-            if hp is not None:
-                ports.append(hp)
+            mapping = _port_mapping(entry)
+            if mapping is not None:
+                mappings.add(mapping)
     except (json.JSONDecodeError, TypeError):
         pass
+    # Symmetric ports stay plain ints; remapped ones become "host:sandbox"
+    ports = [host if host == sandbox else f"{host}:{sandbox}" for host, sandbox in sorted(mappings)]
 
     workspace = (sandbox.get("workspaces") or [""])[0]
     memory = sandbox.get("memory", "8g").lower().removesuffix("b")

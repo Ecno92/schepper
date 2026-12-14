@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
 from click.testing import CliRunner
 from pydantic import ValidationError
 
@@ -38,6 +39,8 @@ SANDBOX_RUNNING = {
 
 PORT_3000 = {"host_port": 3000, "sandbox_port": 3000, "protocol": "tcp4"}
 PORT_8000 = {"host_port": 8000, "sandbox_port": 8000, "protocol": "tcp4"}
+PORT_18000_TO_8000 = {"host_port": 18000, "sandbox_port": 8000, "protocol": "tcp4"}
+PORT_22 = {"host_port": 22, "sandbox_port": 22, "protocol": "tcp4"}
 
 CONFIG = """\
 name: myproject
@@ -116,19 +119,38 @@ def runner():
 
 class TestExpandPorts:
     def test_single_int(self):
-        assert expand_ports([3000]) == [3000]
+        assert expand_ports([3000]) == [(3000, 3000)]
 
     def test_single_str(self):
-        assert expand_ports(["3000"]) == [3000]
+        assert expand_ports(["3000"]) == [(3000, 3000)]
 
     def test_range(self):
-        assert expand_ports(["8000-8002"]) == [8000, 8001, 8002]
+        assert expand_ports(["8000-8002"]) == [(8000, 8000), (8001, 8001), (8002, 8002)]
 
     def test_mixed(self):
-        assert expand_ports(["3000", "8000-8001"]) == [3000, 8000, 8001]
+        assert expand_ports(["3000", "8000-8001"]) == [(3000, 3000), (8000, 8000), (8001, 8001)]
 
     def test_sorted(self):
-        assert expand_ports(["8001", "3000"]) == [3000, 8001]
+        assert expand_ports(["8001", "3000"]) == [(3000, 3000), (8001, 8001)]
+
+    def test_mapping(self):
+        assert expand_ports(["18000:8000"]) == [(18000, 8000)]
+
+    def test_mapping_whitespace_tolerated(self):
+        assert expand_ports([" 18000 : 8000 "]) == [(18000, 8000)]
+
+    def test_range_on_both_sides(self):
+        assert expand_ports(["18000-18002:8000-8002"]) == [(18000, 8000), (18001, 8001), (18002, 8002)]
+
+    def test_mapping_and_symmetric_mixed(self):
+        assert expand_ports(["3000", "18000:8000"]) == [(3000, 3000), (18000, 8000)]
+
+    def test_duplicates_collapsed(self):
+        assert expand_ports([3000, "3000", "3000:3000"]) == [(3000, 3000)]
+
+    def test_same_host_port_different_sandbox_port_raises(self):
+        with pytest.raises(ValueError, match="host port 3000"):
+            expand_ports(["3000:3000", "3000:4000"])
 
 
 # ---------------------------------------------------------------------------
@@ -201,6 +223,36 @@ class TestSandboxConfig:
     def test_valid_port_range(self):
         c = SandboxConfig(ports=["8000-8002"])
         assert c.ports == ["8000-8002"]
+
+    def test_valid_port_mapping(self):
+        c = SandboxConfig(ports=["18000:8000"])
+        assert c.ports == ["18000:8000"]
+
+    def test_valid_port_mapping_range_on_both_sides(self):
+        c = SandboxConfig(ports=["18000-18002:8000-8002"])
+        assert c.ports == ["18000-18002:8000-8002"]
+
+    @pytest.mark.parametrize("spec", [
+        "0:80",                  # host port out of range
+        "80:99999",              # sandbox port out of range
+        "80:0",
+        "1-3:1-4",               # unequal range lengths
+        "18000-18002:8000",      # range on one side only
+        "18000:8000-8002",
+        "5-1:5-1",               # inverted range
+        "abc:80",
+        "80:",
+        ":80",
+        "1:2:3",
+        "-3000",
+    ])
+    def test_invalid_port_specs_rejected(self, spec):
+        with pytest.raises(ValidationError):
+            SandboxConfig(ports=[spec])
+
+    def test_two_entries_claiming_same_host_port_rejected(self):
+        with pytest.raises(ValidationError, match="host port 3000"):
+            SandboxConfig(ports=["3000:3000", "3000:4000"])
 
     def test_negative_cpus_rejected(self):
         with pytest.raises(ValidationError):
@@ -291,6 +343,77 @@ class TestUp:
             with patch("schepper.sh", default_sh(sandboxes=[SANDBOX_RUNNING], ports=[])):
                 result = runner.invoke(cli, ["up"], input="n\n")
         assert result.exit_code != 0
+
+    def test_port_mapping_add_publishes_host_to_sandbox(self, runner):
+        config = CONFIG.replace("ports: []", "ports:\n  - 18000:8000")
+        calls, sh = tracking(default_sh(sandboxes=[SANDBOX_RUNNING], ports=[]))
+        with runner.isolated_filesystem():
+            Path("schepper.yaml").write_text(config)
+            with patch("schepper.sh", sh):
+                result = runner.invoke(cli, ["up"], input="y\n")
+        assert result.exit_code == 0
+        assert "+ 18000:8000" in result.output
+        assert ["sbx", "ports", "myproject", "--publish", "18000:8000"] in calls
+
+    def test_existing_port_mapping_is_up_to_date(self, runner):
+        config = CONFIG.replace("ports: []", "ports:\n  - 18000:8000")
+        with runner.isolated_filesystem():
+            Path("schepper.yaml").write_text(config)
+            sh = default_sh(sandboxes=[SANDBOX_RUNNING], ports=[PORT_18000_TO_8000])
+            with patch("schepper.sh", sh):
+                result = runner.invoke(cli, ["up"])
+        assert result.exit_code == 0
+        assert "up to date" in result.output
+
+    def test_remapping_unpublishes_before_publishing(self, runner):
+        config = CONFIG.replace("ports: []", "ports:\n  - 18000:8000")
+        calls, sh = tracking(default_sh(sandboxes=[SANDBOX_RUNNING], ports=[PORT_8000]))
+        with runner.isolated_filesystem():
+            Path("schepper.yaml").write_text(config)
+            with patch("schepper.sh", sh):
+                result = runner.invoke(cli, ["up"], input="y\n")
+        assert result.exit_code == 0
+        assert "- 8000:8000" in result.output
+        assert "+ 18000:8000" in result.output
+        unpublish = ["sbx", "ports", "myproject", "--unpublish", "8000:8000"]
+        publish = ["sbx", "ports", "myproject", "--publish", "18000:8000"]
+        assert unpublish in calls and publish in calls
+        assert calls.index(unpublish) < calls.index(publish)
+
+    def test_create_publishes_mapped_ports(self, runner):
+        config = CONFIG.replace("ports: []", "ports:\n  - 3000\n  - 18000:8000")
+        calls, sh = tracking(default_sh(sandboxes=[]))
+        with runner.isolated_filesystem():
+            Path("schepper.yaml").write_text(config)
+            with patch("schepper.sh", sh):
+                result = runner.invoke(cli, ["up"], input="y\n")
+        assert result.exit_code == 0
+        create = next(c for c in calls if c[:2] == ["sbx", "create"])
+        published = [create[i + 1] for i, a in enumerate(create) if a == "-p"]
+        assert published == ["3000:3000", "18000:8000"]
+        assert "18000:8000" in result.output
+
+    def test_unquoted_colon_ports_are_not_read_as_base_60(self, runner):
+        # PyYAML (YAML 1.1) would load an unquoted 22:22 as the int 1342
+        config = CONFIG.replace("ports: []", "ports:\n  - 22:22\n  - 1080:22")
+        calls, sh = tracking(default_sh(sandboxes=[]))
+        with runner.isolated_filesystem():
+            Path("schepper.yaml").write_text(config)
+            with patch("schepper.sh", sh):
+                result = runner.invoke(cli, ["up"], input="y\n")
+        assert result.exit_code == 0
+        create = next(c for c in calls if c[:2] == ["sbx", "create"])
+        published = [create[i + 1] for i, a in enumerate(create) if a == "-p"]
+        assert published == ["22:22", "1080:22"]
+
+    def test_invalid_port_mapping_reports_config_error(self, runner):
+        config = CONFIG.replace("ports: []", "ports:\n  - 1-3:1-4")
+        with runner.isolated_filesystem():
+            Path("schepper.yaml").write_text(config)
+            with patch("schepper.sh", default_sh()):
+                result = runner.invoke(cli, ["up"])
+        assert result.exit_code != 0
+        assert "ports" in result.output
 
     def test_memory_change_warns_recreation(self, runner):
         config = CONFIG.replace("memory: 8g", "memory: 16g")
@@ -420,6 +543,15 @@ class TestStatus:
         assert "running" in result.output
         assert "3000" in result.output
 
+    def test_mapped_port_shows_host_and_sandbox_port(self, runner):
+        with runner.isolated_filesystem():
+            Path("schepper.yaml").write_text(CONFIG)
+            sh = default_sh(sandboxes=[SANDBOX_RUNNING], ports=[PORT_18000_TO_8000])
+            with patch("schepper.sh", sh):
+                result = runner.invoke(cli, ["status"])
+        assert result.exit_code == 0
+        assert "ports:     18000:8000" in result.output
+
     def test_stopped(self, runner):
         with runner.isolated_filesystem():
             Path("schepper.yaml").write_text(CONFIG)
@@ -447,6 +579,33 @@ class TestInspect:
         assert "name: myproject" in result.output
         assert "kit: claude" in result.output
         assert "3000" in result.output
+
+    def test_symmetric_ports_are_plain_ints_and_mapped_ones_are_pairs(self, runner):
+        sh = make_sh({
+            "sbx ls --json":              {"stdout": json.dumps([SANDBOX_STOPPED])},
+            "sbx ports myproject --json": {"stdout": json.dumps([PORT_3000, PORT_18000_TO_8000])},
+        })
+        with runner.isolated_filesystem():
+            with patch("schepper.sh", sh):
+                result = runner.invoke(cli, ["inspect", "myproject"])
+        assert result.exit_code == 0
+        data = yaml.safe_load(result.output)
+        assert data["ports"] == [3000, "18000:8000"]
+
+    def test_output_round_trips_through_config(self, runner):
+        ports = [PORT_22, PORT_3000, PORT_18000_TO_8000]
+        sh = make_sh({
+            "sbx ls --json":              {"stdout": json.dumps([SANDBOX_STOPPED])},
+            "sbx ports myproject --json": {"stdout": json.dumps(ports)},
+        })
+        with runner.isolated_filesystem():
+            with patch("schepper.sh", sh):
+                result = runner.invoke(cli, ["inspect", "myproject"])
+            Path("schepper.yaml").write_text(result.output)
+            with patch("schepper.sh", default_sh(sandboxes=[SANDBOX_RUNNING], ports=ports)):
+                up = runner.invoke(cli, ["up"])
+        assert up.exit_code == 0
+        assert "up to date" in up.output
 
     def test_missing_sandbox_exits(self, runner):
         sh = make_sh({"sbx ls --json": {"stdout": json.dumps([])}})
